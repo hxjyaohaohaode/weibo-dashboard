@@ -1,6 +1,6 @@
 """⚙️ 数据管理与爬虫配置"""
 import streamlit as st
-import sys, os, json
+import sys, os, json, subprocess
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from utils.db import get_connection, get_stats, load_config
@@ -24,7 +24,6 @@ with col2:
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(config, f, ensure_ascii=False, indent=2)
         st.cache_data.clear()
-        st.cache_resource.clear()
         st.success("✅ 数据库路径已更新")
         st.rerun()
 
@@ -41,6 +40,79 @@ if conn:
         c4.metric("AI账号", stats.get("ai_verified", 0))
 else:
     st.warning("⚠️ 数据库未找到，请先运行爬虫采集数据。")
+
+st.markdown("---")
+
+# ==================== 🚀 爬虫控制台 ====================
+st.markdown("#### 🚀 爬虫控制台")
+
+# 确定爬虫脚本路径
+scraper_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "微博AI账号采集器_增强版.py")
+if not os.path.exists(scraper_path):
+    st.error(f"❌ 未找到爬虫脚本: {scraper_path}")
+else:
+    st.info("💡 在下方选择运行模式和关键词，点击按钮即可启动爬虫。爬取过程会显示在下方日志中。")
+
+    col1, col2, col3 = st.columns([2, 2, 1])
+    with col1:
+        run_mode = st.selectbox(
+            "运行模式",
+            ["full (全量运行)", "discover (发现账号)", "posts (采集微博)", "comments (采集评论)", "verify (AI验证)"],
+            index=0,
+            help="全量运行会依次执行所有步骤"
+        )
+        mode = run_mode.split(" ")[0]
+    with col2:
+        keywords = st.text_input(
+            "搜索关键词（英文逗号分隔）",
+            value="AI,人工智能,GPT,大模型",
+            help="用于发现AI相关微博账号的关键词"
+        )
+    with col3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        start_btn = st.button("▶️ 启动爬虫", type="primary", use_container_width=True)
+
+    # 爬虫输出日志区域
+    log_area = st.empty()
+
+    if start_btn:
+        # 检查配置
+        cfg = load_config()
+        if cfg.get("cookie", "").startswith("YOUR_") or not cfg.get("cookie"):
+            st.error("❌ 请先在下方「🍪 微博 Cookie 配置」中填入你的微博 Cookie！")
+        else:
+            # 构建命令
+            cmd = [sys.executable, scraper_path, "--mode", mode]
+            if keywords and mode in ("full", "discover"):
+                cmd.extend(["--keywords", keywords])
+
+            st.markdown(f"**执行命令:** `{' '.join(cmd)}`")
+
+            with st.spinner("爬虫运行中，请等待..."):
+                try:
+                    process = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        cwd=os.path.dirname(os.path.dirname(__file__)),
+                    )
+
+                    log_lines = []
+                    for line in process.stdout:
+                        log_lines.append(line.rstrip())
+                        # 只显示最近 50 行
+                        display = "\n".join(log_lines[-50:])
+                        log_area.code(display, language="log")
+
+                    process.wait()
+                    if process.returncode == 0:
+                        st.success("✅ 爬虫运行完成！刷新页面即可查看数据。")
+                    else:
+                        st.error(f"❌ 爬虫异常退出 (返回码: {process.returncode})")
+                except Exception as e:
+                    st.error(f"❌ 启动失败: {e}")
 
 st.markdown("---")
 
@@ -81,7 +153,7 @@ with st.expander("大模型 API 配置", expanded=False):
 st.markdown("---")
 
 # ==================== 微博 Cookie 配置 ====================
-with st.expander("🍪 微博 Cookie 配置", expanded=False):
+with st.expander("🍪 微博 Cookie 配置", expanded=True):
     cookie = st.text_area(
         "微博 Cookie",
         value=config.get("cookie", ""),
@@ -143,30 +215,3 @@ if conn:
                 st.download_button("下载", csv, "AI账号.csv", "text/csv")
             else:
                 st.warning("无数据")
-
-st.markdown("---")
-
-# ==================== 爬虫运行说明 ====================
-st.markdown("#### 🚀 运行爬虫")
-st.markdown("""
-在终端中运行以下命令启动数据采集：
-
-```bash
-# 1. 发现账号
-python 微博AI账号采集器_增强版.py --mode discover --keywords "AI,人工智能,GPT"
-
-# 2. 采集帖子
-python 微博AI账号采集器_增强版.py --mode posts
-
-# 3. 采集评论
-python 微博AI账号采集器_增强版.py --mode comments
-
-# 4. AI验证
-python 微博AI账号采集器_增强版.py --mode verify
-
-# 5. 全量运行
-python 微博AI账号采集器_增强版.py --mode full
-```
-
-采集完成后刷新本看板即可查看数据。
-""")
