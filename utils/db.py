@@ -1,22 +1,19 @@
 """
 数据库工具模块 — 连接微博采集器 SQLite 数据库并提供查询接口
+字段名完全对齐爬虫 _parse_status / _parse_comment / _parse_user 输出
 """
 import sqlite3
 import json
 import os
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any
 
 CST = timezone(timedelta(hours=8))
-
 DEFAULT_DB_PATH = "weibo_ai_data/progress.db"
-
 _CONNECTION = None
 
 
 def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """获取数据库连接（全局单例）"""
     global _CONNECTION
     if _CONNECTION is not None:
         try:
@@ -33,7 +30,6 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 
 def load_config() -> dict:
-    """加载配置文件"""
     config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.json")
     if os.path.exists(config_path):
         with open(config_path, "r", encoding="utf-8") as f:
@@ -42,7 +38,6 @@ def load_config() -> dict:
 
 
 def safe_json(text, default=None):
-    """安全解析 JSON"""
     if not text:
         return default
     try:
@@ -51,11 +46,37 @@ def safe_json(text, default=None):
         return default
 
 
+# ==================== 爬虫字段映射 ====================
+# 爬虫 _parse_status 输出: 作者, 内容, 发布时间, 点赞, 转发, 评论, 来源, 地理位置, 是否原创, 发布设备, 话题, 互动总量
+# 爬虫 _parse_comment 输出: 评论ID, 帖子ID, 评论内容, 评论者, 评论时间, 点赞数, 评论来源
+# 爬虫 _parse_user 输出:   昵称, 简介, 认证, 粉丝数, 关注数, 主页
+
+def _post_field(d: dict, key: str, default=None):
+    """从帖子 JSON 中取值，兼容爬虫实际字段名"""
+    # 直接取
+    val = d.get(key, None)
+    if val is not None:
+        return val
+    # 兼容映射
+    aliases = {
+        "账号昵称": ["作者"],
+        "点赞数": ["点赞"],
+        "转发数": ["转发"],
+        "评论数": ["评论"],
+        "来源设备": ["来源", "发布设备"],
+        "IP属地": ["地理位置"],
+        "微博类型": ["是否原创"],
+    }
+    for alt in aliases.get(key, []):
+        val = d.get(alt, None)
+        if val is not None:
+            return val
+    return default
+
+
 # ==================== 查询函数 ====================
 
-
 def get_stats(_conn) -> dict:
-    """获取全局统计数据"""
     if _conn is None:
         return {}
     try:
@@ -70,22 +91,20 @@ def get_stats(_conn) -> dict:
                 "SELECT COUNT(*) FROM users WHERE is_ai=1 AND ai_confidence>=0.8"
             ).fetchone()[0],
             "total_likes": _conn.execute(
-                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.点赞数') AS INTEGER)),0) FROM posts"
+                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.点赞') AS INTEGER)),0) FROM posts"
             ).fetchone()[0],
             "total_reposts": _conn.execute(
-                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.转发数') AS INTEGER)),0) FROM posts"
+                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.转发') AS INTEGER)),0) FROM posts"
             ).fetchone()[0],
             "total_comment_counts": _conn.execute(
-                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.评论数') AS INTEGER)),0) FROM posts"
+                "SELECT COALESCE(SUM(CAST(json_extract(data,'$.评论') AS INTEGER)),0) FROM posts"
             ).fetchone()[0],
         }
     except Exception:
         return {}
 
 
-
 def get_posts_df(_conn, limit: int = 10000) -> pd.DataFrame:
-    """获取帖子数据 DataFrame"""
     if _conn is None:
         return pd.DataFrame()
     try:
@@ -101,25 +120,28 @@ def get_posts_df(_conn, limit: int = 10000) -> pd.DataFrame:
                 "uid": r[1],
                 "内容": d.get("内容", ""),
                 "发布时间": r[3] or d.get("发布时间", ""),
-                "点赞数": d.get("点赞数", 0),
-                "转发数": d.get("转发数", 0),
-                "评论数": d.get("评论数", 0),
-                "账号昵称": d.get("账号昵称", ""),
-                "微博类型": d.get("微博类型", ""),
-                "来源设备": d.get("来源设备", d.get("source_device", "")),
-                "IP属地": d.get("IP属地", d.get("location", "")),
+                "点赞数": _post_field(d, "点赞数", 0),
+                "转发数": _post_field(d, "转发数", 0),
+                "评论数": _post_field(d, "评论数", 0),
+                "账号昵称": _post_field(d, "账号昵称", ""),
+                "微博类型": _post_field(d, "微博类型", ""),
+                "来源设备": _post_field(d, "来源设备", ""),
+                "IP属地": _post_field(d, "IP属地", ""),
+                "互动总量": d.get("互动总量", 0),
+                "话题": d.get("话题", ""),
             })
         df = pd.DataFrame(records)
         if not df.empty and "发布时间" in df.columns:
             df["发布时间"] = pd.to_datetime(df["发布时间"], errors="coerce")
+        for col in ["点赞数", "转发数", "评论数", "互动总量"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
         return df
     except Exception:
         return pd.DataFrame()
 
 
-
 def get_users_df(_conn, limit: int = 5000) -> pd.DataFrame:
-    """获取用户数据 DataFrame"""
     if _conn is None:
         return pd.DataFrame()
     try:
@@ -165,9 +187,7 @@ def get_users_df(_conn, limit: int = 5000) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_comments_df(_conn, mid: str = None, limit: int = 5000) -> pd.DataFrame:
-    """获取评论数据 DataFrame"""
     if _conn is None:
         return pd.DataFrame()
     try:
@@ -188,7 +208,7 @@ def get_comments_df(_conn, mid: str = None, limit: int = 5000) -> pd.DataFrame:
                 "cid": r[0],
                 "mid": r[1],
                 "评论内容": d.get("评论内容", ""),
-                "评论者": d.get("评论者", ""),
+                "评论者": d.get("用户昵称", d.get("评论者", "")),
                 "评论时间": d.get("评论时间", ""),
                 "点赞数": d.get("点赞数", 0),
                 "collected_at": r[3],
@@ -198,9 +218,7 @@ def get_comments_df(_conn, mid: str = None, limit: int = 5000) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_time_series(_conn) -> pd.DataFrame:
-    """获取按天统计的时间序列数据"""
     if _conn is None:
         return pd.DataFrame()
     try:
@@ -216,17 +234,15 @@ def get_time_series(_conn) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_interaction_series(_conn) -> pd.DataFrame:
-    """获取互动量时间序列"""
     if _conn is None:
         return pd.DataFrame()
     try:
         rows = _conn.execute("""
             SELECT DATE(created_at) as date,
-                   COALESCE(SUM(CAST(json_extract(data,'$.点赞数') AS INTEGER)),0) as likes,
-                   COALESCE(SUM(CAST(json_extract(data,'$.转发数') AS INTEGER)),0) as reposts,
-                   COALESCE(SUM(CAST(json_extract(data,'$.评论数') AS INTEGER)),0) as comment_count
+                   COALESCE(SUM(CAST(json_extract(data,'$.点赞') AS INTEGER)),0) as likes,
+                   COALESCE(SUM(CAST(json_extract(data,'$.转发') AS INTEGER)),0) as reposts,
+                   COALESCE(SUM(CAST(json_extract(data,'$.评论') AS INTEGER)),0) as comment_count
             FROM posts
             WHERE created_at IS NOT NULL AND created_at != ''
             GROUP BY DATE(created_at)
@@ -237,17 +253,15 @@ def get_interaction_series(_conn) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_geo_data(_conn) -> pd.DataFrame:
-    """获取地域分布数据"""
     if _conn is None:
         return pd.DataFrame()
     try:
         rows = _conn.execute("""
-            SELECT json_extract(data,'$.IP属地') as province, COUNT(*) as count
+            SELECT json_extract(data,'$.地理位置') as province, COUNT(*) as count
             FROM posts
-            WHERE json_extract(data,'$.IP属地') IS NOT NULL
-              AND json_extract(data,'$.IP属地') != ''
+            WHERE json_extract(data,'$.地理位置') IS NOT NULL
+              AND json_extract(data,'$.地理位置') != ''
             GROUP BY province
             ORDER BY count DESC
         """).fetchall()
@@ -256,9 +270,7 @@ def get_geo_data(_conn) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_account_ranking(_conn, limit: int = 10) -> pd.DataFrame:
-    """获取账号互动排行"""
     if _conn is None:
         return pd.DataFrame()
     try:
@@ -267,9 +279,9 @@ def get_account_ranking(_conn, limit: int = 10) -> pd.DataFrame:
                    json_extract(u.data,'$.昵称') as nickname,
                    json_extract(u.data,'$.粉丝数') as followers,
                    COUNT(p.mid) as post_count,
-                   COALESCE(SUM(CAST(json_extract(p.data,'$.点赞数') AS INTEGER)),0) as total_likes,
-                   COALESCE(SUM(CAST(json_extract(p.data,'$.转发数') AS INTEGER)),0) as total_reposts,
-                   COALESCE(SUM(CAST(json_extract(p.data,'$.评论数') AS INTEGER)),0) as total_comments
+                   COALESCE(SUM(CAST(json_extract(p.data,'$.点赞') AS INTEGER)),0) as total_likes,
+                   COALESCE(SUM(CAST(json_extract(p.data,'$.转发') AS INTEGER)),0) as total_reposts,
+                   COALESCE(SUM(CAST(json_extract(p.data,'$.评论') AS INTEGER)),0) as total_comments
             FROM users u
             LEFT JOIN posts p ON u.uid = p.uid
             GROUP BY u.uid
@@ -287,9 +299,7 @@ def get_account_ranking(_conn, limit: int = 10) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-
 def get_all_post_contents(_conn, limit: int = 5000) -> list:
-    """获取所有帖子内容用于词云"""
     if _conn is None:
         return []
     try:
@@ -302,9 +312,7 @@ def get_all_post_contents(_conn, limit: int = 5000) -> list:
         return []
 
 
-
 def get_all_comment_contents(_conn, limit: int = 5000) -> list:
-    """获取所有评论内容用于词云"""
     if _conn is None:
         return []
     try:
