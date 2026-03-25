@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.sqlite3
+.env
+weibo_ai_data/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
